@@ -6,7 +6,7 @@
 
 ## ✨ Features
 
-- 🌌 **Dual Logo Themes:** Choose between the official Google Antigravity colorful arch logo or the minimalist Google Gemini 4-pointed gradient star with instant hot-reloading (`npx agy-rich-presence icon [antigravity|gemini]`).
+- 🌌 **Adaptive Logo Themes & Auto Model Detection:** Choose between Google Antigravity, Google Gemini, Anthropic Claude, or enable automatic detection that switches logos on the fly based on the active AI model (`npx agy-rich-presence icon [antigravity|gemini|claude|auto]`).
 - 🚦 **Granular Agent Activity & Status Dots:** Real-time state strings and minimalist colored status dots that dynamically reflect exactly what the agent is doing:
   - 🟢 **Green (`Ready`):** Idle, waiting for user prompt (`Idle - Ready`).
   - 🟡 **Yellow (`Thinking`):** Analyzing context and formulating responses (`Thinking...`).
@@ -21,7 +21,7 @@
     - **When 2 or more projects are working simultaneously:** Displays `Working on {N} projects · <Agent State>` (e.g. `Working on 2 projects · Editing cli.js`).
   - **Live Coding Counters:** Tracks cumulative actions across all open CLI sessions in real-time on your Discord profile:
     `3 edits · 17 cmds · 10 searches · 31 reads · 7 thinks · 13m deep`
-  - **Informative Tooltips:** Hovering over the large app logo reveals all active project names (`Projects: frontend, backend`), while hovering over the status dot shows the active file or command being processed (`Reading app.py`, `Running: npm test`).
+  - **Informative Tooltips:** Hovering over the large app logo reveals all active project names (`Projects (2): frontend, backend`), while hovering over the status dot shows the active file or command being processed (`Reading app.py`, `Running: npm test`).
 - 🪟 **Dynamic Window & Focus Tracking:** Working on multiple projects across different terminal windows (Alacritty, Kitty, GNOME Terminal, etc.)? Rich Presence automatically switches to whichever terminal window you currently have focused.
 - 🪟 **True Cross-Platform Support:**
   - **Linux:** Native packages, Flatpak, Snap, X11 focus tracking.
@@ -93,42 +93,50 @@ You can view or update your configuration at any time:
 # View current config
 npx agy-rich-presence config
 
-# Switch icon theme (antigravity or gemini)
-npx agy-rich-presence icon antigravity
+# Switch icon theme (antigravity, gemini, claude, or auto)
+npx agy-rich-presence icon auto
+npx agy-rich-presence icon claude
 npx agy-rich-presence icon gemini
+npx agy-rich-presence icon antigravity
 
-# Set custom Client ID and App Name
-npx agy-rich-presence config <YOUR_CLIENT_ID> "Antigravity"
+# Set custom Client ID, App Name, and Icon
+npx agy-rich-presence config <YOUR_CLIENT_ID> "Antigravity" [antigravity|gemini|claude|auto]
 ```
 
 Or manually edit `~/.gemini/antigravity-cli/discord_rpc_config.json`:
 
 ```json
 {
-  "client_id": "1552488482918899722",
+  "client_id": "1552496441656873172",
   "app_name": "Antigravity",
-  "icon": "antigravity"
+  "icon": "auto"
 }
 ```
 
-### 🎨 Switching Presence Icons (Antigravity vs. Gemini)
+### 🎨 Switching Presence Icons & Auto Model Detection
 
-You can toggle the presence icon on the fly with instant daemon hot-reloading:
+You can customize the presence logo or set it to automatically detect your active AI model with instant daemon hot-reloading:
 
-- **`antigravity`** (Default): Official Google Antigravity colorful arch logo.
+- **`auto`**: Dynamically switches the logo between **Claude** (Anthropic) and **Gemini** (Google) depending on the active model currently powering your session, falling back to **Antigravity**.
+- **`antigravity`** (Default fallback): Official Google Antigravity colorful arch logo.
 - **`gemini`**: Minimalist Google Gemini 4-pointed gradient star.
+- **`claude`**: Official Anthropic Claude logo.
 
 ```bash
-# Toggle to Gemini star
-npx agy-rich-presence icon gemini
+# Auto-detect active model (Gemini vs. Claude)
+npx agy-rich-presence icon auto
 
-# Toggle back to Antigravity arch
+# Or switch to a specific logo theme
+npx agy-rich-presence icon claude
+npx agy-rich-presence icon gemini
 npx agy-rich-presence icon antigravity
 ```
 
-Both 512x512 transparent PNG assets are included in [`assets/`](assets/):
+All 512x512 transparent PNG assets are included in [`assets/`](assets/):
 - [`assets/antigravity.png`](assets/antigravity.png)
+- [`assets/claude.png`](assets/claude.png)
 - [`assets/gemini.png`](assets/gemini.png)
+- [`assets/logo.png`](assets/logo.png)
 
 ### 🎨 Customizing the Channel / Voice Member List Icon
 In Discord, the small badge icon displayed on the far right of your username in voice channels and server member lists is the **Application Icon** registered in the Discord Developer Portal.
@@ -151,6 +159,7 @@ To set your own custom icon (e.g. Google Gemini star):
 agy-rich-presence/
 ├── assets/
 │   ├── antigravity.png         # Official Antigravity arch logo (512x512)
+│   ├── claude.png              # Anthropic Claude logo (512x512)
 │   ├── gemini.png              # Google Gemini star logo (512x512)
 │   └── logo.png                # Default icon asset (512x512)
 ├── bin/
