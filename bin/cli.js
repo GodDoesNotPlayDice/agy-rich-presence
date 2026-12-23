@@ -251,10 +251,10 @@ switch (command) {
     const newClientId = args[1];
     const newAppName = args[2] && !['antigravity', 'gemini', 'claude', 'auto'].includes(args[2].toLowerCase()) ? args[2] : undefined;
     const newIcon = [args[2], args[3]].find(a => a && ['antigravity', 'gemini', 'claude', 'auto'].includes(a.toLowerCase()));
+    const cfgFile = path.join(CONFIG_DIR, 'discord_rpc_config.json');
 
     if (!newClientId) {
       console.log('\n⚙️  Current Configuration:');
-      const cfgFile = path.join(CONFIG_DIR, 'discord_rpc_config.json');
       if (fs.existsSync(cfgFile)) {
         try {
           const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'));
@@ -267,14 +267,33 @@ switch (command) {
       } else {
         console.log('   (Using default configuration)');
       }
-      console.log('\nUsage: npx agy-rich-presence config <client_id> [app_name] [antigravity|gemini|claude|auto]\n');
+      console.log('\nUsage: npx agy-rich-presence config <client_id> [app_name] [antigravity|gemini|claude|auto]');
+      console.log('       npx agy-rich-presence config reset\n');
+      break;
+    }
+
+    if (newClientId.toLowerCase() === 'reset') {
+      if (fs.existsSync(cfgFile)) {
+        fs.unlinkSync(cfgFile);
+        console.log('\n✅ Configuration reset to defaults.');
+        console.log('✨ The background daemon will hot-reload automatically!\n');
+      } else {
+        console.log('\nℹ️  Already using default configuration.\n');
+      }
+      break;
+    }
+
+    if (!/^\d{17,20}$/.test(newClientId)) {
+      console.error(`\n❌ Invalid Client ID "${newClientId}".`);
+      console.error('   Client ID must be a numeric Discord Application ID (17–20 digits) from the Discord Developer Portal.');
+      console.error('   To restore default settings, run: npx agy-rich-presence config reset\n');
+      process.exitCode = 1;
       break;
     }
 
     if (!fs.existsSync(CONFIG_DIR)) {
       fs.mkdirSync(CONFIG_DIR, { recursive: true });
     }
-    const cfgFile = path.join(CONFIG_DIR, 'discord_rpc_config.json');
     let currentCfg = { client_id: newClientId, app_name: 'Antigravity', icon: 'antigravity' };
     if (fs.existsSync(cfgFile)) {
       try {
@@ -320,7 +339,7 @@ Commands:
   stop         Stop background daemon
   restart      Restart background daemon
   icon         Switch presence icon (antigravity, gemini, claude, or auto)
-  config       View or update client_id, app_name, and icon
+  config       View, update, or reset client_id, app_name, and icon
   uninstall    Completely remove plugin
     `);
     break;
