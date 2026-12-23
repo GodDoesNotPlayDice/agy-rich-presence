@@ -11,6 +11,7 @@ import sys
 import time
 import json
 import socket
+import select
 import struct
 import signal
 import uuid
@@ -146,27 +147,28 @@ def find_discord_socket():
         return None
 
     uid = os.getuid() if hasattr(os, "getuid") else 1000
-    candidates = [
-        f"/run/user/{uid}/app/com.discordapp.Discord/discord-ipc-0",
-        f"/run/user/{uid}/discord-ipc-0",
-        f"/run/user/{uid}/.flatpak/com.discordapp.Discord/xdg-run/discord-ipc-0",
-        "/tmp/discord-ipc-0",
-    ]
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-    if os.path.isdir(runtime_dir):
-        for f in os.listdir(runtime_dir):
-            if f.startswith("discord-ipc-"):
-                candidates.append(os.path.join(runtime_dir, f))
-
-    for p in candidates:
-        if os.path.exists(p):
-            std_sock = f"/run/user/{uid}/discord-ipc-0"
-            if not os.path.exists(std_sock) and p != std_sock:
-                try:
-                    os.symlink(p, std_sock)
-                except Exception:
-                    pass
-            return p
+    search_dirs = dict.fromkeys([
+        f"/run/user/{uid}/app/com.discordapp.Discord",
+        f"/run/user/{uid}",
+        f"/run/user/{uid}/.flatpak/com.discordapp.Discord/xdg-run",
+        f"/run/user/{uid}/snap.discord",
+        runtime_dir,
+        "/tmp",
+    ])
+    for d in search_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for i in range(10):
+            p = os.path.join(d, f"discord-ipc-{i}")
+            if os.path.exists(p):
+                std_sock = f"/run/user/{uid}/discord-ipc-0"
+                if p != std_sock and not os.path.exists(std_sock):
+                    try:
+                        os.symlink(p, std_sock)
+                    except Exception:
+                        pass
+                return p
     return None
 
 def format_time_deep(seconds):
@@ -188,6 +190,51 @@ class DiscordRPC:
         self.sock = None
         self.connected = False
 
+    def _recv_exact(self, length):
+        if length < 0 or length > 1048576:
+            return None
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.sock.recv(length - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_frame(self):
+        header = self._recv_exact(8)
+        if not header:
+            return None, None, None
+        op, length = struct.unpack("<II", header)
+        raw = self._recv_exact(length)
+        if raw is None:
+            return None, None, None
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
+        except Exception:
+            data = None
+        return op, raw, data
+
+    def _send_frame(self, op, raw_payload):
+        self.sock.sendall(struct.pack("<II", op, len(raw_payload)) + raw_payload)
+
+    def poll(self):
+        """Drain pending Unix socket frames to detect disconnects, CLOSE, and PING."""
+        if not self.connected or not self.sock or sys.platform == "win32":
+            return self.connected
+        try:
+            while select.select([self.sock], [], [], 0)[0]:
+                op, raw, _ = self._read_frame()
+                if op is None or op == 2:
+                    self.close()
+                    return False
+                if op == 3:
+                    self._send_frame(4, raw or b"")
+            return True
+        except Exception:
+            self.close()
+            return False
+
     def connect(self):
         sock_path = find_discord_socket()
         if not sock_path:
@@ -202,13 +249,11 @@ class DiscordRPC:
                 self.sock.connect(sock_path)
 
             payload = json.dumps({"v": 1, "client_id": self.client_id}).encode("utf-8")
-            self.sock.sendall(struct.pack("<II", 0, len(payload)) + payload)
-            header = self.sock.recv(8)
-            if len(header) < 8:
+            self._send_frame(0, payload)
+            op, _, data = self._read_frame()
+            if op != 1 or not isinstance(data, dict) or data.get("evt") not in (None, "READY"):
                 self.close()
                 return False
-            op, length = struct.unpack("<II", header)
-            self.sock.recv(length)
             self.connected = True
             return True
         except Exception:
@@ -225,6 +270,8 @@ class DiscordRPC:
             self.sock = None
 
     def set_activity(self, app_name, details, state, start_timestamp, status="idle", status_text=None, icon_theme="antigravity", large_text=None):
+        if self.connected:
+            self.poll()
         if not self.connected:
             if not self.connect():
                 return False
@@ -269,23 +316,30 @@ class DiscordRPC:
             if start_timestamp:
                 activity["timestamps"] = {"start": int(start_timestamp)}
 
+            nonce = str(uuid.uuid4())
             payload = json.dumps({
                 "cmd": "SET_ACTIVITY",
                 "args": {
                     "pid": os.getpid(),
                     "activity": activity
                 },
-                "nonce": str(uuid.uuid4())
+                "nonce": nonce
             }).encode("utf-8")
 
-            self.sock.sendall(struct.pack("<II", 1, len(payload)) + payload)
-            header = self.sock.recv(8)
-            if len(header) < 8:
-                self.close()
-                return False
-            op, length = struct.unpack("<II", header)
-            self.sock.recv(length)
-            return True
+            self._send_frame(1, payload)
+            for _ in range(5):
+                op, raw, data = self._read_frame()
+                if op is None or op == 2 or (isinstance(data, dict) and data.get("evt") == "ERROR"):
+                    self.close()
+                    return False
+                if op == 3:
+                    self._send_frame(4, raw or b"")
+                    continue
+                if isinstance(data, dict) and data.get("nonce") not in (None, nonce):
+                    continue
+                return True
+            self.close()
+            return False
         except Exception:
             self.close()
             return False
@@ -302,7 +356,7 @@ class DiscordRPC:
                 },
                 "nonce": str(uuid.uuid4())
             }).encode("utf-8")
-            self.sock.sendall(struct.pack("<II", 1, len(payload)) + payload)
+            self._send_frame(1, payload)
         except Exception:
             pass
         finally:
@@ -696,6 +750,9 @@ def run_daemon():
                     effective_icon_theme = "gemini"
                 else:
                     effective_icon_theme = "antigravity"
+
+            if rpc.connected and not rpc.poll():
+                last_sent_activity = None
 
             current_key = (app_name, details, state, status, small_status_text, effective_icon_theme, large_text, rpc.connected)
             if current_key != last_sent_activity or not rpc.connected:
