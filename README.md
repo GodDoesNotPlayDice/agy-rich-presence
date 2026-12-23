@@ -109,9 +109,12 @@ Or manually edit `~/.gemini/antigravity-cli/discord_rpc_config.json`:
 {
   "client_id": "1552496441656873172",
   "app_name": "Antigravity",
-  "icon": "auto"
+  "icon": "auto",
+  "idle_timeout": 900
 }
 ```
+
+Set `idle_timeout` (seconds, default `900` = 15 minutes) to automatically clear Discord presence when all sessions sit idle with no agent activity. Set it to `0` to disable idle clearing.
 
 ### 🎨 Switching Presence Icons & Auto Model Detection
 
