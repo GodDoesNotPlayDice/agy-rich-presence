@@ -101,6 +101,9 @@ npx agy-rich-presence icon antigravity
 
 # Set custom Client ID, App Name, and Icon
 npx agy-rich-presence config <YOUR_CLIENT_ID> "Antigravity" [antigravity|gemini|claude|auto]
+
+# Reset configuration back to defaults
+npx agy-rich-presence config reset
 ```
 
 Or manually edit `~/.gemini/antigravity-cli/discord_rpc_config.json`:
