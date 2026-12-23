@@ -1,5 +1,6 @@
 {
   "client_id": "1552496441656873172",
   "app_name": "Antigravity",
-  "icon": "antigravity"
+  "icon": "antigravity",
+  "idle_timeout": 900
 }

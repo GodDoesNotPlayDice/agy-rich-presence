@@ -43,6 +43,7 @@ DEFAULT_CLIENT_ID_ANTIGRAVITY = "1552496441656873172"
 DEFAULT_CLIENT_ID_GEMINI = "1552488482918899722"
 DEFAULT_APP_NAME = "Antigravity"
 DEFAULT_ICON_THEME = "antigravity"
+DEFAULT_IDLE_TIMEOUT = 900  # 15 minutes (0 disables idle clearing)
 
 KNOWN_DEFAULT_CLIENT_IDS = {
     DEFAULT_CLIENT_ID_ANTIGRAVITY,
@@ -67,14 +68,20 @@ def load_user_config():
                     else:
                         active_client_id = configured_client_id
 
+                    try:
+                        idle_timeout = int(data.get("idle_timeout", DEFAULT_IDLE_TIMEOUT))
+                    except (TypeError, ValueError):
+                        idle_timeout = DEFAULT_IDLE_TIMEOUT
+
                     return (
                         active_client_id,
                         data.get("app_name", DEFAULT_APP_NAME),
-                        icon_val
+                        icon_val,
+                        idle_timeout
                     )
             except Exception:
                 pass
-    return DEFAULT_CLIENT_ID_ANTIGRAVITY, DEFAULT_APP_NAME, DEFAULT_ICON_THEME
+    return DEFAULT_CLIENT_ID_ANTIGRAVITY, DEFAULT_APP_NAME, DEFAULT_ICON_THEME, DEFAULT_IDLE_TIMEOUT
 
 if sys.platform == "win32":
     try:
@@ -425,6 +432,31 @@ def get_descendants(pid):
         pass
     return descendants
 
+def get_process_start_time(pid):
+    try:
+        with open("/proc/stat") as f:
+            btime = next(float(line.split()[1]) for line in f if line.startswith("btime "))
+        with open(f"/proc/{pid}/stat") as f:
+            raw = f.read()
+        ticks = int(raw[raw.rfind(")") + 2:].split()[19])
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except Exception:
+        return None
+
+def is_all_idle_expired(all_agy, sessions, idle_timeout, now, first_seen_map):
+    if idle_timeout <= 0:
+        return False
+    latest = 0.0
+    for proc_pid in all_agy:
+        sess = sessions.get(str(proc_pid), {})
+        if sess.get("status") not in (None, "idle"):
+            return False
+        proc_start = get_process_start_time(proc_pid)
+        if proc_start is None:
+            proc_start = first_seen_map.get(proc_pid, now)
+        latest = max(latest, float(sess.get("updated_at") or 0.0), float(proc_start))
+    return (now - latest) >= idle_timeout
+
 def is_foreground_process(pid):
     if sys.platform == "win32":
         return True
@@ -491,7 +523,7 @@ def run_daemon():
     with open(PID_FILE, "w") as f:
         f.write(str(pid))
 
-    client_id, app_name, icon_theme = load_user_config()
+    client_id, app_name, icon_theme, idle_timeout = load_user_config()
     rpc = DiscordRPC(client_id)
 
     def cleanup(signum=None, frame=None):
@@ -514,10 +546,11 @@ def run_daemon():
     default_session_start = int(time.time())
     standby_start_time = None
     was_active = False
+    first_seen_pids = {}
 
     while True:
         try:
-            curr_client_id, curr_app_name, curr_icon_theme = load_user_config()
+            curr_client_id, curr_app_name, curr_icon_theme, idle_timeout = load_user_config()
             if curr_client_id != rpc.client_id:
                 rpc.clear_activity()
                 rpc = DiscordRPC(curr_client_id)
@@ -525,31 +558,13 @@ def run_daemon():
             icon_theme = curr_icon_theme
 
             all_agy = get_all_running_agy()
+            now = time.time()
+            first_seen_pids = {p: first_seen_pids.get(p, now) for p in all_agy}
 
-            # STANDBY MODE: When all agy processes close
-            if not all_agy:
-                if was_active or rpc.connected:
-                    rpc.clear_activity()
-                    last_sent_activity = None
-                    was_active = False
-
-                if standby_start_time is None:
-                    standby_start_time = time.time()
-                elif time.time() - standby_start_time > 900:  # 15 min standby
-                    cleanup()
-
-                time.sleep(1.5)
-                continue
-
-            # ACTIVE MODE: agy process detected!
-            was_active = True
-            standby_start_time = None
-
-            # Read sessions state and cumulative stats
             sessions = {}
             cumulative_stats = {}
             session_start_ts = default_session_start
-            if os.path.exists(STATE_FILE):
+            if all_agy and os.path.exists(STATE_FILE):
                 try:
                     with open(STATE_FILE, "r") as sf:
                         state_json = json.load(sf)
@@ -558,6 +573,25 @@ def run_daemon():
                         session_start_ts = state_json.get("session_start_timestamp", default_session_start)
                 except Exception:
                     sessions = {}
+
+            # STANDBY MODE: When all processes close or remain idle past idle_timeout
+            if not all_agy or is_all_idle_expired(all_agy, sessions, idle_timeout, now, first_seen_pids):
+                if was_active or rpc.connected:
+                    rpc.clear_activity()
+                    last_sent_activity = None
+                    was_active = False
+
+                if standby_start_time is None:
+                    standby_start_time = now
+                elif now - standby_start_time > 900:  # 15 min standby
+                    cleanup()
+
+                time.sleep(1.5)
+                continue
+
+            # ACTIVE MODE: agy process detected!
+            was_active = True
+            standby_start_time = None
 
             # Detect focused agy process, prioritizing an active working agy if focused is idle
             active_win_pid = get_active_window_pid()
