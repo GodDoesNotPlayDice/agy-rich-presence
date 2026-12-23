@@ -44,8 +44,12 @@ def get_agy_ancestor():
             with open(f"/proc/{curr}/cmdline", "rb") as f:
                 cmd = f.read().replace(b"\x00", b" ").decode(errors="ignore")
                 parts = cmd.strip().split()
-                if parts and "agy" in os.path.basename(parts[0]):
-                    return curr
+                if parts:
+                    base = os.path.basename(parts[0])
+                    if base == "agy" or base.startswith("agy."):
+                        return curr
+                    if base == "language_server" and "--override_ide_name" in parts and "antigravity" in parts:
+                        return curr
             with open(f"/proc/{curr}/stat") as sf:
                 curr = int(sf.read().split()[3])
         except Exception:

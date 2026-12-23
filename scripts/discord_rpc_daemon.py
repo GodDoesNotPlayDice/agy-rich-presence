@@ -15,6 +15,7 @@ import struct
 import signal
 import uuid
 import subprocess
+import shutil
 import re
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -341,7 +342,9 @@ def get_active_window_pid():
         except Exception:
             return None
 
-    display = os.environ.get("DISPLAY", ":0")
+    display = os.environ.get("DISPLAY")
+    if not display or not shutil.which("xprop"):
+        return None
     env = dict(os.environ, DISPLAY=display)
     if "XAUTHORITY" not in env:
         env["XAUTHORITY"] = os.path.expanduser("~/.Xauthority")
@@ -435,54 +438,63 @@ def is_foreground_process(pid):
     except Exception:
         return False
 
-def get_all_running_agy():
-    if sys.platform == "win32":
-        results = {}
-        if os.path.exists(STATE_FILE):
-            try:
-                with open(STATE_FILE, "r") as sf:
-                    data = json.load(sf)
-                    for spid, sess in data.get("sessions", {}).items():
-                        try:
-                            ipid = int(spid)
-                            if is_pid_alive(ipid):
-                                results[ipid] = {
-                                    "pid": ipid,
-                                    "cwd": "",
-                                    "project": sess.get("project", "Antigravity CLI"),
-                                    "is_foreground": True
-                                }
-                        except Exception:
-                            pass
-            except Exception:
-                pass
-        return results
+def _is_agy_or_antigravity_cmd(parts):
+    if not parts:
+        return None
+    base = os.path.basename(parts[0])
+    if base == "agy" or base.startswith("agy."):
+        return "cli"
+    if base == "language_server" and "--override_ide_name" in parts and "antigravity" in parts:
+        return "app"
+    return None
 
-    uid = os.getuid() if hasattr(os, "getuid") else 1000
+def get_all_running_agy(sessions=None):
     results = {}
-    for entry in os.listdir("/proc"):
-        if entry.isdigit():
+
+    if sys.platform != "win32" and os.path.isdir("/proc"):
+        uid = os.getuid() if hasattr(os, "getuid") else 1000
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
             try:
-                pid = int(entry)
-                stat_path = f"/proc/{pid}/stat"
-                st = os.stat(stat_path)
-                if st.st_uid != uid:
+                proc_pid = int(entry)
+                if os.stat(f"/proc/{proc_pid}/stat").st_uid != uid:
                     continue
-                cmdline_path = f"/proc/{pid}/cmdline"
-                with open(cmdline_path, "rb") as f:
-                    cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-                    parts = cmd.strip().split()
-                    if parts and "agy" in os.path.basename(parts[0]):
-                        cwd = os.readlink(f"/proc/{pid}/cwd")
-                        project = os.path.basename(os.path.normpath(cwd)) or "root"
-                        results[pid] = {
-                            "pid": pid,
-                            "cwd": cwd,
-                            "project": project,
-                            "is_foreground": is_foreground_process(pid)
-                        }
+                with open(f"/proc/{proc_pid}/cmdline", "rb") as f:
+                    parts = f.read().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip().split()
+                kind = _is_agy_or_antigravity_cmd(parts)
+                if not kind:
+                    continue
+                if kind == "cli":
+                    cwd = os.readlink(f"/proc/{proc_pid}/cwd")
+                    project = os.path.basename(os.path.normpath(cwd)) or "root"
+                    fg = is_foreground_process(proc_pid)
+                else:
+                    cwd, project, fg = "", "Antigravity", False
+                results[proc_pid] = {"pid": proc_pid, "cwd": cwd, "project": project, "is_foreground": fg}
             except Exception:
                 continue
+
+    # Merge any live hook-tracked sessions (Windows, macOS, Desktop App/IDE)
+    if sessions is None and os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as sf:
+                sessions = json.load(sf).get("sessions", {})
+        except Exception:
+            sessions = {}
+    for spid, sess in (sessions or {}).items():
+        try:
+            ipid = int(spid)
+            if ipid not in results and is_pid_alive(ipid):
+                results[ipid] = {
+                    "pid": ipid,
+                    "cwd": "",
+                    "project": sess.get("project", "Antigravity"),
+                    "is_foreground": sys.platform == "win32",
+                }
+        except Exception:
+            pass
+
     return results
 
 def run_daemon():
@@ -524,9 +536,23 @@ def run_daemon():
             app_name = curr_app_name
             icon_theme = curr_icon_theme
 
-            all_agy = get_all_running_agy()
+            # Read sessions state and cumulative stats before process discovery
+            sessions = {}
+            cumulative_stats = {}
+            session_start_ts = default_session_start
+            if os.path.exists(STATE_FILE):
+                try:
+                    with open(STATE_FILE, "r") as sf:
+                        state_json = json.load(sf)
+                        sessions = state_json.get("sessions", {})
+                        cumulative_stats = state_json.get("cumulative_stats", {})
+                        session_start_ts = state_json.get("session_start_timestamp", default_session_start)
+                except Exception:
+                    sessions = {}
 
-            # STANDBY MODE: When all agy processes close
+            all_agy = get_all_running_agy(sessions)
+
+            # STANDBY MODE: When all agy/Antigravity processes close
             if not all_agy:
                 if was_active or rpc.connected:
                     rpc.clear_activity()
@@ -541,60 +567,42 @@ def run_daemon():
                 time.sleep(1.5)
                 continue
 
-            # ACTIVE MODE: agy process detected!
+            # ACTIVE MODE: agy or Antigravity session detected!
             was_active = True
             standby_start_time = None
 
-            # Read sessions state and cumulative stats
-            sessions = {}
-            cumulative_stats = {}
-            session_start_ts = default_session_start
-            if os.path.exists(STATE_FILE):
-                try:
-                    with open(STATE_FILE, "r") as sf:
-                        state_json = json.load(sf)
-                        sessions = state_json.get("sessions", {})
-                        cumulative_stats = state_json.get("cumulative_stats", {})
-                        session_start_ts = state_json.get("session_start_timestamp", default_session_start)
-                except Exception:
-                    sessions = {}
-
-            # Detect focused agy process, prioritizing an active working agy if focused is idle
+            # Detect focused session (X11/Win32), falling back to most recently active session (Wayland-safe)
             active_win_pid = get_active_window_pid()
-            focused_agy = None
-            if active_win_pid:
-                descendants = get_descendants(active_win_pid)
-                for d in descendants:
-                    if d in all_agy:
-                        focused_agy = all_agy[d]
-                        break
+            focused_agy = next(
+                (all_agy[d] for d in ([active_win_pid] + get_descendants(active_win_pid)) if d in all_agy),
+                None,
+            ) if active_win_pid else None
 
-            # Find any background agy instance that is actively working (status != idle)
-            active_working_agy = None
-            for pid, a in all_agy.items():
-                s = sessions.get(str(pid), {})
-                if s.get("status") and s.get("status") != "idle":
-                    active_working_agy = a
-                    break
+            updated_at = lambda a: sessions.get(str(a["pid"]), {}).get("updated_at", 0)
+            active_working_agy = max(
+                (a for p, a in all_agy.items() if sessions.get(str(p), {}).get("status") not in (None, "idle")),
+                key=updated_at,
+                default=None,
+            )
+            most_recent_agy = max(
+                (a for p, a in all_agy.items() if sessions.get(str(p), {}).get("updated_at")),
+                key=updated_at,
+                default=None,
+            )
 
-            if focused_agy:
-                focused_sess = sessions.get(str(focused_agy["pid"]), {})
-                if focused_sess.get("status") and focused_sess.get("status") != "idle":
-                    target_agy = focused_agy
-                elif active_working_agy:
-                    target_agy = active_working_agy
-                else:
-                    target_agy = focused_agy
-                last_active_pid = target_agy["pid"]
+            if focused_agy and sessions.get(str(focused_agy["pid"]), {}).get("status") not in (None, "idle"):
+                target_agy = focused_agy
             elif active_working_agy:
                 target_agy = active_working_agy
-                last_active_pid = target_agy["pid"]
-            elif last_active_pid and last_active_pid in all_agy:
+            elif focused_agy:
+                target_agy = focused_agy
+            elif most_recent_agy:
+                target_agy = most_recent_agy
+            elif last_active_pid in all_agy:
                 target_agy = all_agy[last_active_pid]
             else:
-                foreground_ones = [a for a in all_agy.values() if a["is_foreground"]]
-                target_agy = foreground_ones[0] if foreground_ones else list(all_agy.values())[0]
-                last_active_pid = target_agy["pid"]
+                target_agy = next((a for a in all_agy.values() if a["is_foreground"]), next(iter(all_agy.values())))
+            last_active_pid = target_agy["pid"]
 
             # Formulate activity params for selected agy
             target_pid_str = str(target_agy["pid"])
@@ -605,9 +613,9 @@ def run_daemon():
 
             # 1. Project status calculation across all running agy instances
             projects_status = {}
-            for pid, agy_info in all_agy.items():
+            for proc_pid, agy_info in all_agy.items():
                 proj = agy_info.get("project")
-                s = sessions.get(str(pid), {})
+                s = sessions.get(str(proc_pid), {})
                 if s.get("project"):
                     proj = s.get("project")
                 if not proj or proj in ("Workspace", "root"):
