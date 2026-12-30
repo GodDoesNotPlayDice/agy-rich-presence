@@ -240,7 +240,10 @@ def main():
     if workspace_paths and isinstance(workspace_paths, list):
         workspace_name = os.path.basename(os.path.normpath(workspace_paths[0])) or "Workspace"
 
-    agy_pid = str(get_agy_ancestor())
+    agy_pid = get_agy_ancestor()
+    conv_id = payload.get("conversationId") or ""
+    sess_key = f"{agy_pid}:{conv_id}" if conv_id else str(agy_pid)
+    now = time.time()
 
     # Load state
     state_data = {"sessions": {}}
@@ -254,134 +257,100 @@ def main():
             pass
 
     sessions = state_data.get("sessions", {})
-    curr_sess = sessions.get(agy_pid, {})
-    start_ts = curr_sess.get("start_timestamp", int(time.time()))
+    curr_sess = sessions.get(sess_key, {})
+    start_ts = curr_sess.get("start_timestamp", int(now))
 
     # Detect active model from payload; fallback to previously stored value
     model_name = payload.get("modelName") or curr_sess.get("model", "")
 
     # Load / initialize cumulative stats
-    cumulative_stats = state_data.get("cumulative_stats", {
-        "edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0
-    })
+    stat_keys = ("edits", "cmds", "searches", "reads", "thinks")
+    cumulative_stats = state_data.get("cumulative_stats")
     if not isinstance(cumulative_stats, dict):
-        cumulative_stats = {"edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0}
-    for k in ("edits", "cmds", "searches", "reads", "thinks"):
-        if k not in cumulative_stats:
-            cumulative_stats[k] = 0
+        cumulative_stats = {}
+    for k in stat_keys:
+        cumulative_stats.setdefault(k, 0)
 
-    session_start_ts = state_data.get("session_start_timestamp", int(time.time()))
-    last_act = state_data.get("last_activity_timestamp", time.time())
+    session_start_ts = state_data.get("session_start_timestamp", int(now))
+    last_act = state_data.get("last_activity_timestamp", now)
 
     # If all sessions were inactive for > 15 minutes, reset cumulative session stats
-    if time.time() - last_act > 900:
-        cumulative_stats = {"edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0}
-        session_start_ts = int(time.time())
+    if now - last_act > 900:
+        cumulative_stats = {k: 0 for k in stat_keys}
+        session_start_ts = int(now)
 
     # Per-session stats
-    stats = curr_sess.get("stats", {
-        "edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0
-    })
+    stats = curr_sess.get("stats")
     if not isinstance(stats, dict):
-        stats = {"edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0}
-    for k in ("edits", "cmds", "searches", "reads", "thinks"):
-        if k not in stats:
-            stats[k] = 0
+        stats = {}
+    for k in stat_keys:
+        stats.setdefault(k, 0)
 
+    status = status_text = state = None
     if event == "SessionStart":
-        stats = {"edits": 0, "cmds": 0, "searches": 0, "reads": 0, "thinks": 0}
-        sessions[agy_pid] = {
-            "status": "idle",
-            "status_text": "Ready to code",
-            "state": "Idle - Ready",
-            "project": workspace_name,
-            "model": model_name,
-            "start_timestamp": int(time.time()),
-            "updated_at": time.time(),
-            "stats": stats
-        }
+        stats = {k: 0 for k in stat_keys}
+        start_ts = int(now)
+        status, status_text, state = "idle", "Ready to code", "Idle - Ready"
     elif event == "PreInvocation":
-        stats["thinks"] = stats.get("thinks", 0) + 1
-        cumulative_stats["thinks"] = cumulative_stats.get("thinks", 0) + 1
-        sessions[agy_pid] = {
-            "status": "working",
-            "status_text": "Thinking / Generating response",
-            "state": "Thinking...",
-            "project": workspace_name,
-            "model": model_name,
-            "start_timestamp": start_ts,
-            "updated_at": time.time(),
-            "stats": stats
-        }
+        stats["thinks"] += 1
+        cumulative_stats["thinks"] += 1
+        status, status_text, state = "working", "Thinking / Generating response", "Thinking..."
     elif event == "PreToolUse":
-        tool_call = payload.get("toolCall", {})
-        status, status_text, state = parse_tool_activity(tool_call)
-        if status == "reading":
-            stats["reads"] = stats.get("reads", 0) + 1
-            cumulative_stats["reads"] = cumulative_stats.get("reads", 0) + 1
-        elif status == "editing":
-            stats["edits"] = stats.get("edits", 0) + 1
-            cumulative_stats["edits"] = cumulative_stats.get("edits", 0) + 1
-        elif status in ("executing", "tool"):
-            stats["cmds"] = stats.get("cmds", 0) + 1
-            cumulative_stats["cmds"] = cumulative_stats.get("cmds", 0) + 1
-        elif status == "searching":
-            stats["searches"] = stats.get("searches", 0) + 1
-            cumulative_stats["searches"] = cumulative_stats.get("searches", 0) + 1
+        status, status_text, state = parse_tool_activity(payload.get("toolCall", {}))
+        metric = {"reading": "reads", "editing": "edits", "executing": "cmds", "tool": "cmds", "searching": "searches"}.get(status)
+        if metric:
+            stats[metric] += 1
+            cumulative_stats[metric] += 1
+    elif event == "PostToolUse":
+        status, status_text, state = "working", "Thinking / Analyzing results", "Thinking..."
+    elif event in ("PostInvocation", "Stop"):
+        status, status_text, state = "idle", "Ready - Waiting for prompt", "Idle - Ready"
 
-        sessions[agy_pid] = {
+    if status is not None:
+        if conv_id:
+            sessions.pop(str(agy_pid), None)
+        sessions[sess_key] = {
+            "pid": agy_pid,
             "status": status,
             "status_text": status_text,
             "state": state,
             "project": workspace_name,
             "model": model_name,
             "start_timestamp": start_ts,
-            "updated_at": time.time(),
-            "stats": stats
-        }
-    elif event == "PostToolUse":
-        sessions[agy_pid] = {
-            "status": "working",
-            "status_text": "Thinking / Analyzing results",
-            "state": "Thinking...",
-            "project": workspace_name,
-            "model": model_name,
-            "start_timestamp": start_ts,
-            "updated_at": time.time(),
-            "stats": stats
-        }
-    elif event in ("PostInvocation", "Stop"):
-        sessions[agy_pid] = {
-            "status": "idle",
-            "status_text": "Ready - Waiting for prompt",
-            "state": "Idle - Ready",
-            "project": workspace_name,
-            "model": model_name,
-            "start_timestamp": start_ts,
-            "updated_at": time.time(),
-            "stats": stats
+            "updated_at": now,
+            "stats": stats,
         }
 
-    # Clean up stale sessions
+    # Clean up dead PIDs and stale idle conversation entries
     clean_sessions = {}
-    for spid, sval in sessions.items():
+    for skey, sval in sessions.items():
+        if not isinstance(sval, dict):
+            continue
         try:
-            pid_int = int(spid)
-            if is_pid_alive(pid_int):
-                clean_sessions[spid] = sval
+            pid_int = int(sval.get("pid") or skey.split(":", 1)[0])
+            if not is_pid_alive(pid_int):
+                continue
+            if ":" in skey and sval.get("status") == "idle" and now - sval.get("updated_at", 0) > 900:
+                continue
+            clean_sessions[skey] = sval
         except Exception:
             pass
     state_data["sessions"] = clean_sessions
     state_data["cumulative_stats"] = cumulative_stats
     state_data["session_start_timestamp"] = session_start_ts
-    state_data["last_activity_timestamp"] = time.time()
+    state_data["last_activity_timestamp"] = now
 
     os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp_file = f"{STATE_FILE}.tmp.{os.getpid()}"
     try:
-        with open(STATE_FILE, "w") as f:
+        with open(tmp_file, "w") as f:
             json.dump(state_data, f)
+        os.replace(tmp_file, STATE_FILE)
     except Exception:
-        pass
+        try:
+            os.remove(tmp_file)
+        except OSError:
+            pass
 
     ensure_daemon()
 

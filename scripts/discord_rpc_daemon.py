@@ -435,6 +435,21 @@ def is_foreground_process(pid):
     except Exception:
         return False
 
+def _session_pid(skey, sess):
+    try:
+        return int(sess.get("pid") or skey.split(":", 1)[0])
+    except Exception:
+        return None
+
+def get_pid_sessions(sessions, pid):
+    return [s for k, s in sessions.items() if isinstance(s, dict) and _session_pid(k, s) == pid]
+
+def pick_best_session(pid_sessions):
+    if not pid_sessions:
+        return {}
+    working = [s for s in pid_sessions if s.get("status") not in (None, "idle")]
+    return max(working or pid_sessions, key=lambda s: s.get("updated_at", 0))
+
 def get_all_running_agy():
     if sys.platform == "win32":
         results = {}
@@ -444,8 +459,8 @@ def get_all_running_agy():
                     data = json.load(sf)
                     for spid, sess in data.get("sessions", {}).items():
                         try:
-                            ipid = int(spid)
-                            if is_pid_alive(ipid):
+                            ipid = _session_pid(spid, sess)
+                            if ipid and is_pid_alive(ipid):
                                 results[ipid] = {
                                     "pid": ipid,
                                     "cwd": "",
@@ -571,14 +586,14 @@ def run_daemon():
 
             # Find any background agy instance that is actively working (status != idle)
             active_working_agy = None
-            for pid, a in all_agy.items():
-                s = sessions.get(str(pid), {})
+            for proc_pid, a in all_agy.items():
+                s = pick_best_session(get_pid_sessions(sessions, proc_pid))
                 if s.get("status") and s.get("status") != "idle":
                     active_working_agy = a
                     break
 
             if focused_agy:
-                focused_sess = sessions.get(str(focused_agy["pid"]), {})
+                focused_sess = pick_best_session(get_pid_sessions(sessions, focused_agy["pid"]))
                 if focused_sess.get("status") and focused_sess.get("status") != "idle":
                     target_agy = focused_agy
                 elif active_working_agy:
@@ -597,26 +612,20 @@ def run_daemon():
                 last_active_pid = target_agy["pid"]
 
             # Formulate activity params for selected agy
-            target_pid_str = str(target_agy["pid"])
-            sess = sessions.get(target_pid_str, {})
+            sess = pick_best_session(get_pid_sessions(sessions, target_agy["pid"]))
             status = sess.get("status", "idle")
             status_text = sess.get("status_text", None)
             current_action = sess.get("state") or status_text
 
-            # 1. Project status calculation across all running agy instances
+            # 1. Project status calculation across all running instances and concurrent conversations
             projects_status = {}
-            for pid, agy_info in all_agy.items():
-                proj = agy_info.get("project")
-                s = sessions.get(str(pid), {})
-                if s.get("project"):
-                    proj = s.get("project")
-                if not proj or proj in ("Workspace", "root"):
-                    proj = target_agy.get("project", "Antigravity CLI")
-
-                st = s.get("status", "idle")
-                if proj not in projects_status:
-                    projects_status[proj] = []
-                projects_status[proj].append(st)
+            for proc_pid, agy_info in all_agy.items():
+                pid_sessions = get_pid_sessions(sessions, proc_pid) or [{}]
+                for s in pid_sessions:
+                    proj = s.get("project") or agy_info.get("project")
+                    if not proj or proj in ("Workspace", "root"):
+                        proj = target_agy.get("project", "Antigravity CLI")
+                    projects_status.setdefault(proj, []).append(s.get("status", "idle"))
 
             all_unique_projects = list(projects_status.keys())
             working_projects = [
